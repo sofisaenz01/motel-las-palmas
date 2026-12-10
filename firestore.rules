@@ -1,0 +1,499 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: configuracion
+    // Document ID: {docId} (e.g., "general")
+    // Access: Read-only for authenticated users; all client writes denied.
+    //
+    // Collection: tiposhabitacion
+    // Document ID: {docId}
+    // Access: Read-only for authenticated users; all client writes denied.
+    //
+    // Collection: habitaciones
+    // Document ID: {habId} (string cabin number, e.g., "1".."16")
+    // Fields:
+    //   - numero: number (optional on partial update, 1..1000)
+    //   - tipo: string (optional, 1..100 chars)
+    //   - estado: string (required when present, enum: 'disponible' | 'ocupada' | 'limpieza' | 'reservada')
+    //   - activa: bool (optional)
+    //   - estadiaActualId: string | null (optional, max 128 chars)
+    //   - reservaActualId: string | null (optional, max 128 chars)
+    //   - ultimaReservaActualizada: timestamp (optional)
+    //
+    // Collection: estancias
+    // Document ID: {estId} (auto-generated)
+    // Fields:
+    //   - habitacionId: string (required, immutable, 1..20 chars)
+    //   - numeroHabitacion: number (required, immutable, 1..1000)
+    //   - huesped: map { nombre, documento, telefono, placa } (required, strings)
+    //   - horaEntrada: timestamp (required, immutable)
+    //   - horaSalida: timestamp (required)
+    //   - tipoTarifa: string (required, 1..40 chars)
+    //   - tarifaBase: number (required, >= 0)
+    //   - extras: list (required, max 50 items)
+    //   - total: number (required, >= 0)
+    //   - metodoPago: string (required, enum: 'efectivo' | 'transferencia')
+    //   - estado: string (required, enum: 'activa' | 'finalizada')
+    //   - reservaId: string | null (optional, max 128 chars, immutable)
+    //   - turnoId: string (required, immutable, 1..128 chars)
+    //   - creadaPor: string (required, immutable, == auth.uid on create)
+    //   - fechaCreacion: timestamp (required, immutable)
+    // Access: Read, create, update for authenticated users; delete forbidden.
+    //
+    // Collection: reservas
+    // Document ID: {resId} (auto-generated)
+    // Fields:
+    //   - habitacionId: string (required, 1..20 chars)
+    //   - numeroHabitacion: number (required, 1..1000)
+    //   - huesped: map { nombre, documento, telefono, correo } (required, strings)
+    //   - fechaHoraInicio: timestamp (required)
+    //   - fechaHoraFin: timestamp (required)
+    //   - tipoTarifa: string (required, 1..40 chars)
+    //   - tarifa: number (required, >= 0)
+    //   - metodoPago: string (required, enum: 'efectivo' | 'transferencia')
+    //   - origen: string (optional, immutable, 1..40 chars)
+    //   - estado: string (required, enum: 'pendiente' | 'confirmada' | 'cancelada' | 'completada' | 'no_show')
+    //   - tokenVerificacion: string (optional, immutable, max 128 chars)
+    //   - fechaCreacion: timestamp (required, immutable)
+    // Access: Read, create, update for authenticated users; delete forbidden.
+    //
+    // Collection: ventas
+    // Document ID: {ventaId} (auto-generated)
+    // Fields:
+    //   - estanciaId: string (required, 1..128 chars)
+    //   - numeroHabitacion: number (required, 1..1000)
+    //   - monto: number (required; >= 0 for 'estancia'/'extension', bounded for 'ajuste')
+    //   - metodoPago: string (required, enum: 'efectivo' | 'transferencia')
+    //   - tipo: string (required, enum: 'estancia' | 'extension' | 'ajuste')
+    //   - fecha: timestamp (required)
+    //   - turnoId: string (required, 1..128 chars)
+    // Access: Read and create for authenticated users; update and delete strictly forbidden.
+    //
+    // Collection: turnos
+    // Document ID: {turnoId} (auto-generated)
+    // Fields:
+    //   - empleadoId: string (required, immutable, == auth.uid on create)
+    //   - empleadoEmail: string (required, immutable, max 120 chars)
+    //   - inicio: timestamp (required, immutable)
+    //   - fin: timestamp | null (required; null while 'abierto', timestamp when 'cerrado')
+    //   - estado: string (required, enum: 'abierto' | 'cerrado')
+    //   - efectivoInicial: number (required, immutable, >= 0)
+    //   - totalEfectivoSistema: number (required)
+    //   - totalTransferenciaSistema: number (required)
+    //   - cantidadEstancias: number (required, >= 0)
+    //   - efectivoContado: number (required, >= 0)
+    //   - diferencia: number (required)
+    //   - observaciones: string (required, max 1000 chars)
+    // Access: Read, create, update for authenticated users (only when existing estado != 'cerrado'); delete forbidden.
+    //
+    // Collection: resumenDiario
+    // Document ID: {fechaId} (YYYY-MM-DD)
+    // Fields:
+    //   - totalIngresos: number (optional)
+    //   - totalEfectivo: number (optional)
+    //   - totalTransferencia: number (optional)
+    //   - cantidadEstancias: number (optional)
+    // Access: Read, create, update for authenticated users; delete forbidden.
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalNullableId(data, field) {
+      return !(field in data) ||
+        data[field] == null ||
+        isValidString(data[field], 1, 128);
+    }
+
+    function isValidMetodoPago(metodo) {
+      return metodo is string && metodo in ['efectivo', 'transferencia'];
+    }
+
+    function isValidHuespedEstancia(h) {
+      return h is map &&
+        h.keys().hasOnly(['nombre', 'documento', 'telefono', 'placa']) &&
+        (!('nombre' in h) || isValidString(h.nombre, 0, 120)) &&
+        (!('documento' in h) || isValidString(h.documento, 0, 40)) &&
+        (!('telefono' in h) || isValidString(h.telefono, 0, 30)) &&
+        (!('placa' in h) || isValidString(h.placa, 0, 20));
+    }
+
+    function isValidHuespedReserva(h) {
+      return h is map &&
+        h.keys().hasOnly(['nombre', 'documento', 'telefono', 'correo']) &&
+        (!('nombre' in h) || isValidString(h.nombre, 0, 120)) &&
+        (!('documento' in h) || isValidString(h.documento, 0, 40)) &&
+        (!('telefono' in h) || isValidString(h.telefono, 0, 30)) &&
+        (!('correo' in h) || isValidString(h.correo, 0, 120));
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidHabitacionFields(data) {
+      return (!('numero' in data) || (data.numero is number && data.numero >= 1 && data.numero <= 1000)) &&
+        (!('tipo' in data) || isValidString(data.tipo, 1, 100)) &&
+        (!('estado' in data) || (data.estado is string && data.estado in ['disponible', 'ocupada', 'limpieza', 'reservada'])) &&
+        (!('activa' in data) || data.activa is bool) &&
+        isValidOptionalNullableId(data, 'estadiaActualId') &&
+        isValidOptionalNullableId(data, 'reservaActualId') &&
+        (!('ultimaReservaActualizada' in data) || data.ultimaReservaActualizada is timestamp);
+    }
+
+    function isValidHabitacion(data) {
+      return hasOnlyAllowedFields([
+          'numero',
+          'tipo',
+          'estado',
+          'activa',
+          'estadiaActualId',
+          'reservaActualId',
+          'ultimaReservaActualizada'
+        ]) &&
+        isValidHabitacionFields(data);
+    }
+
+    function isValidEstancia(data) {
+      return hasOnlyAllowedFields([
+          'habitacionId',
+          'numeroHabitacion',
+          'huesped',
+          'horaEntrada',
+          'horaSalida',
+          'tipoTarifa',
+          'tarifaBase',
+          'extras',
+          'total',
+          'metodoPago',
+          'estado',
+          'reservaId',
+          'turnoId',
+          'creadaPor',
+          'fechaCreacion'
+        ]) &&
+        hasRequiredFields([
+          'habitacionId',
+          'numeroHabitacion',
+          'huesped',
+          'horaEntrada',
+          'horaSalida',
+          'tipoTarifa',
+          'tarifaBase',
+          'extras',
+          'total',
+          'metodoPago',
+          'estado',
+          'turnoId',
+          'creadaPor',
+          'fechaCreacion'
+        ]) &&
+        isValidString(data.habitacionId, 1, 20) &&
+        data.numeroHabitacion is number && data.numeroHabitacion >= 1 && data.numeroHabitacion <= 1000 &&
+        isValidHuespedEstancia(data.huesped) &&
+        data.horaEntrada is timestamp &&
+        data.horaSalida is timestamp &&
+        isValidString(data.tipoTarifa, 1, 40) &&
+        data.tarifaBase is number && data.tarifaBase >= 0 && data.tarifaBase <= 10000000 &&
+        data.extras is list && data.extras.size() <= 50 &&
+        data.total is number && data.total >= 0 && data.total <= 20000000 &&
+        isValidMetodoPago(data.metodoPago) &&
+        data.estado is string && data.estado in ['activa', 'finalizada'] &&
+        isValidOptionalNullableId(data, 'reservaId') &&
+        isValidString(data.turnoId, 1, 128) &&
+        isValidString(data.creadaPor, 1, 128) &&
+        data.fechaCreacion is timestamp;
+    }
+
+    function isValidReserva(data) {
+      return hasOnlyAllowedFields([
+          'habitacionId',
+          'numeroHabitacion',
+          'huesped',
+          'fechaHoraInicio',
+          'fechaHoraFin',
+          'tipoTarifa',
+          'tarifa',
+          'metodoPago',
+          'origen',
+          'estado',
+          'tokenVerificacion',
+          'fechaCreacion'
+        ]) &&
+        hasRequiredFields([
+          'habitacionId',
+          'numeroHabitacion',
+          'huesped',
+          'fechaHoraInicio',
+          'fechaHoraFin',
+          'tipoTarifa',
+          'tarifa',
+          'metodoPago',
+          'estado',
+          'fechaCreacion'
+        ]) &&
+        isValidString(data.habitacionId, 1, 20) &&
+        data.numeroHabitacion is number && data.numeroHabitacion >= 1 && data.numeroHabitacion <= 1000 &&
+        isValidHuespedReserva(data.huesped) &&
+        data.fechaHoraInicio is timestamp &&
+        data.fechaHoraFin is timestamp &&
+        data.fechaHoraFin > data.fechaHoraInicio &&
+        isValidString(data.tipoTarifa, 1, 40) &&
+        data.tarifa is number && data.tarifa >= 0 && data.tarifa <= 10000000 &&
+        isValidMetodoPago(data.metodoPago) &&
+        (!('origen' in data) || isValidString(data.origen, 1, 40)) &&
+        data.estado is string && data.estado in ['pendiente', 'confirmada', 'cancelada', 'completada', 'no_show'] &&
+        (!('tokenVerificacion' in data) || isValidString(data.tokenVerificacion, 0, 128)) &&
+        data.fechaCreacion is timestamp;
+    }
+
+    function isValidVenta(data) {
+      return hasOnlyAllowedFields([
+          'estanciaId',
+          'numeroHabitacion',
+          'monto',
+          'metodoPago',
+          'tipo',
+          'fecha',
+          'turnoId'
+        ]) &&
+        hasRequiredFields([
+          'estanciaId',
+          'numeroHabitacion',
+          'monto',
+          'metodoPago',
+          'tipo',
+          'fecha',
+          'turnoId'
+        ]) &&
+        isValidString(data.estanciaId, 1, 128) &&
+        data.numeroHabitacion is number && data.numeroHabitacion >= 1 && data.numeroHabitacion <= 1000 &&
+        data.tipo is string && data.tipo in ['estancia', 'extension', 'ajuste'] &&
+        data.monto is number &&
+        (
+          (data.tipo in ['estancia', 'extension'] && data.monto >= 0 && data.monto <= 20000000) ||
+          (data.tipo == 'ajuste' && data.monto >= -10000000 && data.monto <= 10000000)
+        ) &&
+        isValidMetodoPago(data.metodoPago) &&
+        data.fecha is timestamp &&
+        isValidString(data.turnoId, 1, 128);
+    }
+
+    function isValidTurno(data) {
+      return hasOnlyAllowedFields([
+          'empleadoId',
+          'empleadoEmail',
+          'inicio',
+          'fin',
+          'estado',
+          'efectivoInicial',
+          'totalEfectivoSistema',
+          'totalTransferenciaSistema',
+          'cantidadEstancias',
+          'efectivoContado',
+          'diferencia',
+          'observaciones'
+        ]) &&
+        hasRequiredFields([
+          'empleadoId',
+          'empleadoEmail',
+          'inicio',
+          'fin',
+          'estado',
+          'efectivoInicial',
+          'totalEfectivoSistema',
+          'totalTransferenciaSistema',
+          'cantidadEstancias',
+          'efectivoContado',
+          'diferencia',
+          'observaciones'
+        ]) &&
+        isValidString(data.empleadoId, 1, 128) &&
+        isValidString(data.empleadoEmail, 0, 120) &&
+        data.inicio is timestamp &&
+        data.estado is string && data.estado in ['abierto', 'cerrado'] &&
+        (
+          (data.estado == 'abierto' && data.fin == null) ||
+          (data.estado == 'cerrado' && data.fin is timestamp)
+        ) &&
+        data.efectivoInicial is number && data.efectivoInicial >= 0 && data.efectivoInicial <= 50000000 &&
+        data.totalEfectivoSistema is number && data.totalEfectivoSistema >= -50000000 && data.totalEfectivoSistema <= 100000000 &&
+        data.totalTransferenciaSistema is number && data.totalTransferenciaSistema >= -50000000 && data.totalTransferenciaSistema <= 100000000 &&
+        data.cantidadEstancias is number && data.cantidadEstancias >= 0 && data.cantidadEstancias <= 10000 &&
+        data.efectivoContado is number && data.efectivoContado >= 0 && data.efectivoContado <= 100000000 &&
+        data.diferencia is number && data.diferencia >= -100000000 && data.diferencia <= 100000000 &&
+        isValidString(data.observaciones, 0, 1000);
+    }
+
+    function isValidResumenDiario(data) {
+      return hasOnlyAllowedFields([
+          'totalIngresos',
+          'totalEfectivo',
+          'totalTransferencia',
+          'cantidadEstancias'
+        ]) &&
+        data.keys().size() > 0 &&
+        (!('totalIngresos' in data) || (data.totalIngresos is number && data.totalIngresos >= -50000000 && data.totalIngresos <= 200000000)) &&
+        (!('totalEfectivo' in data) || (data.totalEfectivo is number && data.totalEfectivo >= -50000000 && data.totalEfectivo <= 200000000)) &&
+        (!('totalTransferencia' in data) || (data.totalTransferencia is number && data.totalTransferencia >= -50000000 && data.totalTransferencia <= 200000000)) &&
+        (!('cantidadEstancias' in data) || (data.cantidadEstancias is number && data.cantidadEstancias >= 0 && data.cantidadEstancias <= 10000));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Configuración y tipos de habitación: solo lectura para usuarios autenticados
+    match /configuracion/{docId} {
+      allow read: if isAuthenticated();
+      allow create, update, delete: if false;
+    }
+
+    match /tiposhabitacion/{docId} {
+      allow read: if isAuthenticated();
+      allow create, update, delete: if false;
+    }
+
+    // 2. Habitaciones (cabañas): lectura y escritura para usuarios autenticados con validación de estado/campos
+    match /habitaciones/{habId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && isValidHabitacion(request.resource.data);
+      allow update: if isAuthenticated() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'numero',
+          'tipo',
+          'estado',
+          'activa',
+          'estadiaActualId',
+          'reservaActualId',
+          'ultimaReservaActualizada'
+        ]) &&
+        isValidHabitacionFields(request.resource.data);
+      allow delete: if isAuthenticated();
+    }
+
+    // 3. Estancias: lectura, creación y actualización para autenticados; borrado prohibido
+    match /estancias/{estId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() &&
+        isValidEstancia(request.resource.data) &&
+        request.resource.data.creadaPor == request.auth.uid &&
+        request.resource.data.estado == 'activa';
+      allow update: if isAuthenticated() &&
+        isValidEstancia(request.resource.data) &&
+        areImmutableFieldsUnchanged([
+          'habitacionId',
+          'numeroHabitacion',
+          'horaEntrada',
+          'reservaId',
+          'turnoId',
+          'creadaPor',
+          'fechaCreacion'
+        ]) &&
+        !(resource.data.estado == 'finalizada' && request.resource.data.estado == 'activa');
+      allow delete: if false;
+    }
+
+    // 4. Reservas: lectura, creación y actualización para autenticados; borrado prohibido
+    match /reservas/{resId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && isValidReserva(request.resource.data);
+      allow update: if isAuthenticated() &&
+        isValidReserva(request.resource.data) &&
+        areImmutableFieldsUnchanged([
+          'origen',
+          'tokenVerificacion',
+          'fechaCreacion'
+        ]);
+      allow delete: if false;
+    }
+
+    // 5. Ventas: inmutables (solo lectura y creación para autenticados)
+    match /ventas/{ventaId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && isValidVenta(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // 6. Turnos de caja: lectura, creación y actualización si no está 'cerrado'; borrado prohibido
+    match /turnos/{turnoId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() &&
+        isValidTurno(request.resource.data) &&
+        request.resource.data.empleadoId == request.auth.uid &&
+        request.resource.data.estado == 'abierto' &&
+        request.resource.data.totalEfectivoSistema == 0 &&
+        request.resource.data.totalTransferenciaSistema == 0 &&
+        request.resource.data.cantidadEstancias == 0;
+      allow update: if isAuthenticated() &&
+        resource.data.estado != 'cerrado' &&
+        isValidTurno(request.resource.data) &&
+        areImmutableFieldsUnchanged([
+          'empleadoId',
+          'empleadoEmail',
+          'inicio',
+          'efectivoInicial'
+        ]);
+      allow delete: if false;
+    }
+
+    // 7. Resumen diario: lectura, creación y actualización para autenticados; borrado prohibido
+    match /resumenDiario/{fechaId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() &&
+        fechaId.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        isValidResumenDiario(request.resource.data);
+      allow update: if isAuthenticated() &&
+        fechaId.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        isValidResumenDiario(request.resource.data);
+      allow delete: if false;
+    }
+
+    // 8. Denegación por defecto para cualquier otra ruta
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
